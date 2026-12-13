@@ -1,40 +1,30 @@
-# Muziekdashboard
+# Europese ticketprijzen
 
-## Wat moet je uploaden?
+Dit dashboard vergelijkt een logistische S-curve met een Random Forest voor Europese enkele economyreizen. Kies eerst een vertrekluchthaven en vervolgens een beschikbare bestemming. De zijbalk bevat ook filters voor vliegtuigcategorie, seizoen, vertrekdag, dagdeel, vluchtduur en maatschappij. Dezelfde selectie geldt voor alle tabbladen.
 
-Alles in deze map:
-- app.py: startbestand
-- grafieken.py: grafiekfuncties
-- requirements.txt: benodigde pakketten
-- BRONNEN.md: bronvermelding
-- data/: alle gegevens voor het dashboard
+## Starten in PowerShell
 
-De exporthulpmiddelen en het notebook zijn niet nodig om de app te starten.
+Voer vanuit de map `cm/dashboard` het volgende uit. De eerste twee opdrachten zijn alleen nodig voor een nieuwe installatie.
 
-## GitHub
+```powershell
+uv venv --python 3.12
+uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address=127.0.0.1
+```
 
-1. Maak een repository met de naam muziek-dashboard.
-2. Kies Add file > Upload files.
-3. Sleep de inhoud van deze map erin, inclusief de map data.
-4. Kies Commit changes. app.py moet direct in de hoofdmap staan.
+Lokaal gebruikt het dashboard de CSV in `../data`. De GitHub-versie kan de gecomprimeerde CSV in `data/Europese_ticketprijzen.csv.gz` gebruiken. Na een wijziging van de gegevens kun je de Grid Search, validatie en eindtest opnieuw uitvoeren. Dit duurt enkele minuten. Het rapport bevat een checksum, zodat het dashboard cijfers voor de juiste versie toont.
 
-## Streamlit
+```powershell
+.\.venv\Scripts\python.exe ticket_models.py
+```
 
-1. Ga naar https://share.streamlit.io en meld je aan via GitHub.
-2. Kies Create app en daarna Yup, I have an app.
-3. Selecteer je repository, branch main en bestand app.py.
-4. Kies bij Advanced settings Python 3.13.
-5. Klik Deploy. De link die verschijnt is jouw online dashboard.
+## Interpretatie
 
-## Lokaal
+- **S-curve** en **Random Forest** tonen elk de verwachte prijs voor het gekozen vluchtprofiel. Met **Dagen vóór vertrek** selecteer je het boekingsmoment voor de prijskaarten en de markering in de grafiek. Onder de grafiek kun je de dagwaarden als CSV downloaden.
+- **Vergelijking** toont beide voorspellingen en de belangrijkste modelparameters. De toetsresultaten tonen ook de fouten voor het boekingsvenster bij het geselecteerde aantal dagen. De afstemming gebruikt vijf vouwen op de trainingsset, gegroepeerd per vlucht. De selectie van extra variabelen gebruikt een aparte chronologische validatieset, gevolgd door de eindtest.
 
-Open een terminal in deze map en voer uit:
+De prijzen zijn gemeten aanbiedingen. De CSV bevat geen verkoopaantallen, dus het dashboard schat geen vraag of prijselasticiteit.
 
-    python -m streamlit run app.py
+## Streamlit Community Cloud
 
-Bij een oude weergave: stop de lokale app, start opnieuw en ververs de browser met Ctrl+F5.
-
-## Documentatie
-
-- https://docs.github.com/en/repositories/working-with-files/managing-files/adding-a-file-to-a-repository
-- https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy
+Pak het publicatiepakket uit in de hoofdmap van het GitHub-repository. Kies op [Streamlit Community Cloud](https://share.streamlit.io/) **Create app**, selecteer dat repository en de branch met het pakket en stel **Main file path** in op `app.py`. Kies Python **3.12** onder **Advanced settings**. Na de eerste start staat de app op een `streamlit.app`-adres. Via **Share** bepaal je wie het adres kan openen.

@@ -1,134 +1,256 @@
-from pathlib import Path
 import json
 
+import numpy as np
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
-from grafieken import (
-    METINGEN, audio_data, dekking, plot_audio, plot_genre,
-    plot_taak, plot_verdeling, samenvatting, selectie, voorbereiden,
+from ticket_data import (
+    DAYS, DAY_PARTS, FLIGHT, HORIZONS, LABELS, PRICE, SEASONS, WEEKDAYS,
 )
+from ticket_data import horizons as booking_windows
+from ticket_models import (
+    DATA_PATH, FOREST, LOGISTIC, REFERENCE, REPORT_PATH, data_hash, fit_models, forecast,
+)
+from ticket_ui import ACTUAL, chart, dataset, euro, labels, number, show_table
 
-st.set_page_config(page_title="Muziek en studeren", layout="wide")
-st.title("Muziek en studeren")
-st.write("Verken energie, stemming en ervaren studiemoeilijkheid. "
-         "De grafieken laten samenhang zien, geen bewezen oorzaak en gevolg.")
 
-map_dashboard = Path(__file__).resolve().parent
-map_data = map_dashboard / "data"
-try:
-    # Volledige eindtabel uit het notebook, met de gekozen 24 kolommen.
-    df = pd.read_csv(map_data / "dashboard_data.csv")
-    # Hulptabel: welke mergerijen horen bij hetzelfde oorspronkelijke antwoord?
-    herkomst = pd.read_csv(map_data / "grafiekdata.csv")
-    controle_kolommen = [
-        "track_id", "track_genre", "Studietaak", "Energieverschil",
-        "Stemmingsverschil", "Moeilijkheid studie", "energy", "valence",
-        "tempo", "danceability"
-    ]
-    pd.testing.assert_frame_equal(
-        df[controle_kolommen], herkomst[controle_kolommen], check_dtype=False
+st.set_page_config(page_title="Europese ticketprijzen", page_icon=":material/flight_takeoff:", layout="wide")
+COMPARISON = "Vergelijking"
+
+
+@st.cache_data(max_entries=2)
+def validation_report(data_revision, report_revision):
+    if report_revision is None:
+        return None
+    report = json.loads(REPORT_PATH.read_text(encoding="utf-8"))
+    return report if report["csv_sha256"] == data_hash(DATA_PATH) else None
+
+
+@st.cache_resource(max_entries=2, show_spinner="De S-curve en Random Forest trainen…")
+def dashboard_models(revision, additional, parameters, _data):
+    return fit_models(_data, additional, parameters)
+
+
+def scenario_filter(data, column, order=None):
+    present = set(data[column].unique())
+    values = sorted(present) if order is None else [value for value in order if value in present]
+    key = f"scenario_{column}"
+    if st.session_state.get(key) not in [None, *values]:
+        st.session_state[key] = None
+    choice = st.selectbox(
+        LABELS[column], [None, *values], key=key,
+        format_func=lambda value: "Alle" if value is None else (
+            f"{value:g} min" if column == "duration_min" else str(value)
+        ),
     )
-    data = voorbereiden(df, herkomst)
-except (OSError, ValueError, KeyError, AssertionError):
-    st.error("De databestanden ontbreken of horen niet bij dezelfde merge. "
-             "Controleer of de bestanden in de map data bij dezelfde merge horen.")
+    return data if choice is None else data.loc[data[column].eq(choice)]
+
+
+def select_flight_profile(data):
+    with st.sidebar:
+        st.subheader("Vluchtprofiel", anchor=False)
+        origins = sorted(data["origin"].unique())
+        origin = st.selectbox(
+            "Vertrekluchthaven", origins, key="origin", index=origins.index("AMS") if "AMS" in origins else 0,
+        )
+        outbound = data.loc[data["origin"].eq(origin)]
+        destinations = sorted(outbound["destination"].unique())
+        if st.session_state.get("destination") not in destinations:
+            st.session_state["destination"] = "MAD" if origin == "AMS" and "MAD" in destinations else destinations[0]
+        destination = st.selectbox("Bestemmingsluchthaven", destinations, key="destination")
+        subset = outbound.loc[outbound["destination"].eq(destination)]
+        subset = scenario_filter(subset, "aircraft_category")
+        subset = scenario_filter(subset, "season", SEASONS)
+        subset = scenario_filter(subset, "weekday", WEEKDAYS)
+        subset = scenario_filter(subset, "day_part", DAY_PARTS)
+        subset = scenario_filter(subset, "duration_min")
+        subset = scenario_filter(subset, "airline")
+    return subset
+
+
+def booking_control(first, last):
+    with st.container(border=True, gap="xxsmall"):
+        st.subheader("Boekingsmoment", anchor=False)
+        if first == last:
+            st.caption(f"Voor dit vluchtprofiel zijn alleen metingen beschikbaar op {first} dagen vóór vertrek.")
+            return first
+        bounds = (first, last)
+        if st.session_state.get("booking_bounds") != bounds or "booking_day" not in st.session_state:
+            previous = st.session_state.get("booking_day", st.session_state.get("preferred_booking_day", 14))
+            st.session_state["booking_day"] = min(max(previous, first), last)
+            st.session_state["booking_bounds"] = bounds
+        day = st.slider("Dagen vóór vertrek", first, last, key="booking_day")
+        st.session_state["preferred_booking_day"] = day
+        return day
+
+
+def show_forecast(values, subset, route, day, view):
+    point = values.loc[values[DAYS].eq(day)].iloc[0]
+    models_to_show = [LOGISTIC, FOREST] if view == COMPARISON else [view]
+    st.subheader(f"Ticketprijs op {day} dagen vóór vertrek", anchor=False)
+    cards = st.columns(len(models_to_show) + 1)
+    for card, model in zip(cards, models_to_show):
+        card.metric(model, euro(point[model]), border=True, height="stretch")
+    count = int(point["Metingen"])
+    cards[-1].metric(
+        "Gemeten prijs op deze dag", euro(point[ACTUAL]),
+        f"{number(count)} prijsmetingen", delta_color="off", delta_arrow="off", border=True, height="stretch",
+    )
+    with st.container(border=True):
+        st.subheader("Prijsontwikkeling vóór vertrek", anchor=False)
+        chart(labels(values), LABELS[DAYS], [*models_to_show, ACTUAL], "Ticketprijs (€)",
+              f"Verwachte en gemeten ticketprijzen voor {route} met een markering op {day} dagen vóór vertrek.",
+              key="price_curve", selected_day=day)
+        st.caption("De verticale lijn markeert het gekozen boekingsmoment. De stippen tonen gemeten gemiddelden per dag.")
+    with st.expander("Prijzen per dag en export"):
+        visible = [DAYS, *models_to_show, ACTUAL, "Metingen"]
+        display = labels(values[visible]).round(2)
+        st.caption(f"Gemiddelde over alle {number(len(subset))} prijsmetingen in de selectie · {euro(subset[PRICE].mean())}")
+        show_table(display, "Voorspelde en gemeten ticketprijzen per boekingsdag.", [*models_to_show, ACTUAL])
+        st.download_button("Download scenario als CSV", display.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                           file_name="ticketprijs_scenario.csv", mime="text/csv", icon=":material/download:",
+                           on_click="ignore")
+
+
+def show_model_details(models, view, additional):
+    if view == LOGISTIC:
+        with st.expander("Formule en parameters van de S-curve"):
+            curve = models.logistic.curve
+            st.latex(r"P(d)=P_{\min}+\frac{P_{\max}-P_{\min}}{1+e^{-6(d_0-d)/T}}")
+            st.markdown(
+                f"Het geschatte buigpunt $d_0$ ligt op **{curve.midpoint:.1f} dagen vóór vertrek**. "
+                f"$T$ is **{curve.transition:.1f} dagen**, ongeveer de tijd tussen 5% en 95% van de "
+                r"geschatte prijsstijging. Het vluchtprofiel bepaalt de prijsgrenzen $P_{\min}$ en $P_{\max}$."
+            )
+    elif view == FOREST:
+        with st.expander("Instellingen van de Random Forest"):
+            show_forest_parameters(models, additional)
+    else:
+        with st.expander("Belangrijkste modelparameters"):
+            curve = models.logistic.curve
+            st.markdown(f"**S-curve** · buigpunt {curve.midpoint:.1f} dagen vóór vertrek · overgang {curve.transition:.1f} dagen")
+            show_forest_parameters(models, additional)
+
+
+def show_forest_parameters(models, additional):
+    forest = models.forest.named_steps["randomforestregressor"]
+    st.markdown(
+        f"**Random Forest** · {forest.n_estimators} bomen · maximale diepte {forest.max_depth} · "
+        f"minimaal {forest.min_samples_leaf} metingen per blad · max_features {forest.max_features:.0%}"
+    )
+    if additional:
+        st.caption("Toegevoegde invoervariabelen · " + ", ".join(LABELS[column].lower() for column in additional))
+
+
+def show_model_page(data, subset, info, report, revision, view):
+    route = subset["route"].iloc[0]
+    name = info["route_names"].get(route)
+    st.header(f"{route} · {name}" if name else route, anchor=False)
+    flight_count = subset[FLIGHT].nunique()
+    st.caption(f"{number(flight_count)} vluchten · {number(len(subset))} prijsmetingen")
+    first, last = int(subset[DAYS].min()), int(subset[DAYS].max())
+    day = booking_control(first, last)
+    if flight_count < 10:
+        st.warning("Dit profiel bevat minder dan tien vluchten. De gemeten prijzen zijn gevoelig voor uitschieters.")
+    if report is None and view != LOGISTIC:
+        st.info("Random Forest gebruikt de standaardinstellingen voor deze versie van de CSV.")
+    additional = tuple(report["additional"]) if report else ("airline", "route_profile")
+    parameters = report["parameters"] if report else {}
+    models = dashboard_models(revision, additional, parameters, data)
+    values = forecast(models, subset, np.arange(first, last + 1))
+    show_forecast(values, subset, route, day, view)
+    show_model_details(models, view, additional)
+    if view == COMPARISON:
+        show_evaluation(report, day)
+
+
+def show_evaluation(report, day):
+    st.header("Prestaties op ongeziene vluchten", anchor=False)
+    if report is None:
+        st.info("Voor deze versie van de CSV is nog geen validatierapport beschikbaar.")
+        st.code(r".\.venv\Scripts\python.exe ticket_models.py", language="powershell")
+        return
+    results = pd.DataFrame(report["results"])
+    scope = st.segmented_control("Toetsset", list(results["Toets"].unique()),
+                                  default=results["Toets"].iloc[0], required=True, key="evaluation_scope")
+    scores = results.loc[results["Toets"].eq(scope)].drop(columns="Toets")
+    for card, (_, row) in zip(st.columns(len(scores)), scores.iterrows()):
+        card.metric(row["Model"], euro(row["RMSE (€)"]), border=True, help="RMSE op deze toetsset.")
+    st.caption("MAE is de gemiddelde absolute afwijking. RMSE straft grote afwijkingen zwaarder. Positieve bias betekent gemiddeld te hoge voorspellingen.")
+    score_columns = ["MAE (€)", "RMSE (€)", "Bias (€)"]
+    show_table(scores, "Foutmaten en toetsomvang per voorspelmodel.", score_columns)
+    if scope == "Recente economyprijzen":
+        st.caption("Deze extra toets combineert een andere meetperiode en andere prijsbronnen. De dataset laat hun afzonderlijke invloed niet zien.")
+
+    horizons = pd.DataFrame(report["horizons"])
+    horizon_scores = horizons.loc[horizons["Toets"].eq(scope)].drop(columns="Toets")
+    booking_window = booking_windows(pd.Series([day])).iloc[0]
+    selected_scores = horizon_scores.loc[horizon_scores["Boekingsvenster"].eq(booking_window)]
+    comparison = horizon_scores.pivot(index="Boekingsvenster", columns="Model", values="RMSE (€)")
+    comparison = comparison.reindex([group for group in HORIZONS if group in comparison.index]).reset_index()
+    with st.container(border=True):
+        st.subheader("Voorspelfout per boekingsvenster", anchor=False)
+        st.caption(f"Het gekozen boekingsmoment valt in **{booking_window}**. De foutmaten komen uit de volledige toetsset voor dat venster.")
+        if selected_scores.empty:
+            st.info("De toetsset bevat geen metingen voor dit boekingsvenster.")
+        else:
+            show_table(selected_scores, "Voorspelfouten voor het boekingsvenster van de gekozen dag.", score_columns)
+        chart(comparison.round(2), "Boekingsvenster", [LOGISTIC, FOREST, REFERENCE], "RMSE (€)",
+              "Voorspelfouten van beide modellen en het routegemiddelde per boekingsvenster.",
+              key="horizon_error", kind="bar")
+        with st.expander("Foutmaten voor alle boekingsvensters"):
+            show_table(horizon_scores, "Voorspelfouten en aantallen per model en boekingsvenster.", score_columns)
+
+    st.subheader("Toegevoegde variabelen", anchor=False)
+    st.caption(f"Gekozen op de chronologische validatieset · {report['feature_label']}. "
+               "Alle varianten gebruiken dezelfde afgestemde instellingen en dezelfde validatieset.")
+    show_table(pd.DataFrame(report["features"]).drop(columns="kolommen"),
+               "Effect van maatschappij en routeprofiel op de Random Forest-validatiefout.", score_columns)
+
+    with st.expander("Trainingsopzet, vijfvoudige cross-validatie en Grid Search"):
+        st.markdown(
+            f"Het archief is op vertrekdatum verdeeld in ongeveer 70% training, 15% validatie en 15% eindtest "
+            f"op vluchtniveau. De validatieperiode begint op **{report['validation_start']}** en de eindtest "
+            f"op **{report['test_start']}**. Voor elke toets tellen alleen prijzen mee die vanaf de start "
+            "van die periode zijn waargenomen. Daardoor kunnen de aantallen na filtering afwijken van de verhouding. "
+            "Het referentiemodel voorspelt het gemiddelde van de trainingsprijzen voor de route."
+        )
+        show_table(pd.DataFrame(report["splits"]), "Omvang van trainings-, validatie- en toetssets.")
+        st.markdown(
+            "Binnen de eerste trainingsperiode doorloopt elke hyperparametercombinatie vijf vouwen. "
+            "Metingen voor dezelfde vlucht blijven in één vouw. De grid is gerangschikt op gemiddelde RMSE. "
+            "De Random Forest-score per vouw gebruikt de beste gridcombinatie met beide extra variabelen."
+        )
+        grid = pd.DataFrame(report["grid"])
+        show_table(grid, "Geteste hyperparameters met spreiding en RMSE per vouw.",
+                   [column for column in grid if column.startswith(("RMSE", "Vouw"))])
+        cv = pd.DataFrame(report["cv"]).pivot(index="Vouw", columns="Model", values="RMSE (€)").reset_index()
+        show_table(cv, "Vijfvoudige validatie-RMSE per model en vouw.", [LOGISTIC, FOREST, REFERENCE])
+        st.caption("Na selectie zijn beide modellen opnieuw getraind op de archiefvluchten vóór de eindtest. "
+                   "De scenariovoorspellingen gebruiken daarna alle bruikbare dagmetingen.")
+
+
+st.title("Europese ticketprijzen", anchor=False)
+st.caption("Verwachte prijs van een enkele economyreis voor het gekozen boekingsmoment.")
+
+try:
+    data_stat = DATA_PATH.stat()
+    revision = (data_stat.st_mtime_ns, data_stat.st_size)
+    data, info = dataset(revision)
+    report_revision = REPORT_PATH.stat().st_mtime_ns if REPORT_PATH.is_file() else None
+    report = validation_report(revision, report_revision)
+except (OSError, ValueError) as error:
+    st.error(f"Het dashboard kon de gegevens niet laden. {error}")
     st.stop()
 
-st.caption(f"Eindtabel na de merge: {len(df)} rijen en {len(df.columns)} kolommen.")
-
-# Gebaseerd op de officiële Streamlit-documentatie; zie BRONNEN.md.
-meting = st.selectbox("Wat wil je bekijken?", METINGEN)
-minimum = st.slider("Minimumaantal geldige antwoorden per genre", 1, 20, 1)
-toon_tabel = st.checkbox("Toon de gegevenstabel per genre", value=True)
-
-if meting in ("Energieverschil", "Stemmingsverschil"):
-    st.caption("Verschil = latere meting − beginmeting. Positief betekent hoger bij de latere meting.")
-else:
-    st.caption("Studiemoeilijkheid wordt weergegeven met de scores uit de vragenlijst.")
-st.caption("Een deelnemer kan meerdere antwoorden hebben gegeven. "
-           "n telt antwoorden, geen unieke deelnemers. Bij kleine aantallen zijn conclusies onzeker.")
-
-st.subheader("Per genre")
-sub = selectie(data, "track_genre", meting, minimum)
-st.caption(dekking(data, sub))
-st.caption("Elk antwoord telt eenmaal per genre. Een nummer met meerdere genres kan in meerdere groepen voorkomen.")
-st.plotly_chart(plot_genre(data, meting, minimum), use_container_width=True)
-if toon_tabel:
-    st.dataframe(samenvatting(data, "track_genre", meting, minimum), hide_index=True)
-
-st.subheader("Per studietaak")
-st.caption("Het minimumfilter hierboven geldt alleen voor genres.")
-st.caption(dekking(data, selectie(data, "Studietaak", meting)))
-st.plotly_chart(plot_taak(data, meting), use_container_width=True)
-st.plotly_chart(plot_taak(data, meting, box=True), use_container_width=True)
-
-st.subheader("Audiokenmerken")
-st.caption(dekking(data, audio_data(data, meting)))
-st.caption("Bij meerdere gekoppelde tracks nemen we het gemiddelde per audiokenmerk "
-           "over verschillende tracks. Ontbrekende kenmerken worden afzonderlijk behandeld.")
-st.plotly_chart(plot_audio(data, meting), use_container_width=True)
-st.caption("De lijn toont een verkennende lineaire trend. Door het kleine aantal antwoorden is de uitkomst onzeker.")
-
-st.subheader("Alle beschikbare antwoorden")
-st.caption(dekking(data, selectie(data, None, meting)))
-st.plotly_chart(plot_verdeling(data, meting), use_container_width=True)
-
-with st.expander("Dataframe na de merge en ontbrekende waarden"):
-    st.dataframe(df, hide_index=True)
-    missing = pd.DataFrame({
-        "Aantal ontbrekend": df.isna().sum(),
-        "Percentage ontbrekend": (df.isna().mean() * 100).round(1)
-    }).sort_values("Aantal ontbrekend", ascending=False)
-    st.dataframe(missing)
-
-with st.expander("Methode en bronnen"):
-    st.write("De oorspronkelijke data behouden alle dubbele rijen. Alleen voor grafieken telt een "
-             "oorspronkelijk antwoord eenmaal mee, of eenmaal per genre. Ontbrekende waarden worden niet ingevuld.")
-    st.markdown((map_dashboard / "BRONNEN.md").read_text(encoding="utf-8"))
-
-st.divider()
-st.header("Meer gegevens: de losse datasets")
-st.write("Deze grafieken gebruiken de brondata zonder een match te vereisen. "
-         "Ze beschrijven muziekkenmerken en voorkeuren, geen effect van muziek op stemming of energie.")
-broninfo = json.loads((map_data / "broninfo.json").read_text(encoding="utf-8"))
-
-st.subheader("Spotify: muziekkenmerken per genre")
-spotify_genres = pd.read_csv(map_data / "spotify_genres.csv")
-kenmerk = st.selectbox("Welk muziekkenmerk wil je vergelijken?",
-                       ["energy", "valence", "tempo", "danceability"])
-aantal_genres = st.slider("Aantal Spotify-genres met het hoogste gemiddelde", 5,
-                          int(broninfo["spotify_genres"]), 15)
-spotify_plot = (spotify_genres[spotify_genres["Kenmerk"] == kenmerk]
-                .sort_values("Gemiddelde", ascending=False).head(aantal_genres)
-                .sort_values("Gemiddelde"))
-fig_spotify = px.bar(
-    spotify_plot, x="Gemiddelde", y="Genre", orientation="h",
-    hover_data={"Aantal": True, "Gemiddelde": ":.3f"},
-    title=f"De {aantal_genres} genres met de hoogste gemiddelde {kenmerk}",
-    labels={"Gemiddelde": f"Gemiddelde {kenmerk}", "Aantal": "Geldige Spotify-rijen"}
-)
-fig_spotify.update_layout(height=max(450, 25 * aantal_genres + 120))
-st.caption(f"Gebaseerd op {broninfo['spotify_gebruikt']:,} Spotify-rijen in "
-           f"{broninfo['spotify_genres']} genres. Dubbele bronrijen zijn behouden; "
-           "het aantal rijen is niet hetzelfde als het aantal unieke nummers. "
-           "Eén rij met een speelduur van nul is niet gebruikt. Beweeg over een balk voor n.")
-st.plotly_chart(fig_spotify, use_container_width=True)
-
-st.subheader("Studenten: dagelijkse muziekvoorkeur versus studievoorkeur")
-voorkeuren = pd.read_csv(map_data / "studenten_voorkeuren.csv")
-volgorde = (voorkeuren[voorkeuren["Context"] == "Tijdens studeren"]
-            .sort_values("Gemiddelde", ascending=False)["Genre"].tolist())
-fig_voorkeur = px.bar(
-    voorkeuren, x="Gemiddelde", y="Genre", color="Context",
-    orientation="h", barmode="group", category_orders={"Genre": volgorde},
-    hover_data={"Aantal": True, "Gemiddelde": ":.2f"},
-    labels={"Gemiddelde": "Gemiddelde voorkeursscore", "Aantal": "Geldige antwoorden"},
-    title="Muziekvoorkeuren in twee situaties"
-)
-fig_voorkeur.update_layout(height=850)
-st.caption(f"{broninfo['studenten']} studenten beoordeelden {broninfo['student_genres']} genres. "
-           "Beide situaties zijn beoordeeld door dezelfde studenten; we tellen ze niet als twee groepen. "
-           "Deze grafiek heeft geen Spotify-match nodig. De genre-indeling komt uit het codeboek van de vragenlijst.")
-st.plotly_chart(fig_voorkeur, use_container_width=True)
+subset = select_flight_profile(data)
+st.html("""<style>
+    .st-key-model_navigation [role="tablist"] { justify-content: safe center; }
+</style>""")
+views = [LOGISTIC, FOREST, COMPARISON]
+with st.container(key="model_navigation"):
+    tabs = st.tabs(views, key="model_tab", on_change="rerun")
+    for view, tab in zip(views, tabs):
+        if tab.open:
+            with tab:
+                show_model_page(data, subset, info, report, revision, view)
